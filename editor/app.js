@@ -210,7 +210,7 @@ function pruneStoredPlaces() {
 async function attach(choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
-    setStatus('compiling', 'Finding this file in your workspaces…')
+    setStatus('', 'Opening preview…')
     const input = await withText({ ...choice }, app.doc.value)
     const answer = await request('latex.attach', input, 120000)
     if (!answer.sessionId) {
@@ -350,17 +350,16 @@ function applyState(state) {
   app.since = state.version
   const result = state.result
   const engine = (result?.usedLatexmk ? `latexmk with ${state.engine}` : state.engine) + (result?.usedPreamble ? ', precompiled preamble' : '')
-  if (state.status === 'compiling' || (state.status === 'idle' && !result)) {
+  if (state.status === 'compiling') {
     setStatus('compiling', `Compiling ${state.name}…`, `${state.root}\n${engine}`)
+    if (!viewer.hasDocument) setEmpty('Compiling…')
   } else if (result) {
     const errors = result.issues.filter((issue) => issue.severity === 'error').length
-    const label =
-      state.status === 'ok'
-        ? `Compiled in ${formatMs(result.durationMs)}`
-        : state.status === 'warnings'
-          ? `Compiled with ${plural(errors, 'error')}`
-          : 'Build failed'
-    const title = `${state.root}\n${engine}, ${formatMs(result.durationMs)}\nOutput: ${state.outDir}`
+    let label = 'Build failed'
+    if (state.status === 'ok') label = result.cached ? 'PDF up to date' : `Compiled in ${formatMs(result.durationMs)}`
+    if (state.status === 'warnings') label = `Compiled with ${plural(errors, 'error')}`
+    const detail = result.cached ? engine : `${engine}, ${formatMs(result.durationMs)}`
+    const title = `${state.root}\n${detail}\nOutput: ${state.outDir}`
     const sync = syncLabel(state.upload)
     if (sync) setStatus(sync.kind ?? state.status, `${label} · ${sync.text}`, `${title}\n${sync.title}`)
     else setStatus(state.status, label, title)

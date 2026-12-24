@@ -3,6 +3,7 @@ window.__pluginStarted = true
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
 import { createViewer } from './viewer.js'
+import { scrollAnchors } from './scroll-sync.js'
 import { cachedFrame, cachedPdf, rememberFrame, rememberPdf } from './preview-cache.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
@@ -86,6 +87,7 @@ const viewer = createViewer({
     els.download.disabled = false
   },
   onRendered: scheduleFrame,
+  onScroll: followPdf,
   onDoubleClick: (point) => void syncInverse(point),
   onFind: (result) => showFindResult(result)
 })
@@ -104,6 +106,7 @@ const app = {
   issuesOpen: false,
   userToggledIssues: false,
   editor: null, // CodeMirror controller in split mode
+  scrollSync: null,
   project: null, // outline, labels, citations... from the worker
   projectKey: null,
   closed: false
@@ -412,6 +415,9 @@ function applyState(state) {
   if (state.rev && state.rev !== app.shownRev && state.rev !== app.loadingRev) {
     void loadPdf(state)
   }
+  if (app.editor && state.rev && (state.status === 'ok' || state.status === 'warnings')) {
+    void prepareScrollSync(state.rev)
+  }
 }
 
 /** Paths compare with forward slashes: Windows paths arrive with backslashes. */
@@ -647,6 +653,46 @@ function toast(message) {
   setTimeout(() => note.remove(), 3500)
 }
 
+// Fetch the map once per build, never on the trackpad's scroll path.
+async function prepareScrollSync(rev) {
+  const { sessionId } = app
+  if (app.scrollSync?.rev === rev && app.scrollSync.sessionId === sessionId) return
+  const sync = { rev, sessionId, pending: false, anchors: null }
+  app.scrollSync = sync
+  try {
+    const rows = []
+    for (;;) {
+      const part = await request('latex.scrollMap', { sessionId, rev, offset: rows.length })
+      if (app.closed || app.scrollSync !== sync) return
+      if (!part) {
+        app.scrollSync = null
+        return
+      }
+      rows.push(...part.rows)
+      if (!part.more) break
+    }
+    sync.anchors = scrollAnchors(rows)
+    if (sync.pending) followPdf()
+  } catch {
+    // SyncTeX is optional. A later build can supply a fresh map.
+    if (app.scrollSync === sync) app.scrollSync = null
+  }
+}
+
+function followPdf() {
+  const sync = app.scrollSync
+  if (!sync || sync.rev !== app.shownRev || sync.sessionId !== app.sessionId || app.closed) return
+  sync.pending = !sync.anchors
+  if (sync.pending) return
+  const target = viewer.sourceAtCenter(sync.anchors)
+  if (target) app.editor.follow(target)
+}
+
+function cancelFollow() {
+  if (app.scrollSync) app.scrollSync.pending = false
+  app.editor?.cancelFollow()
+}
+
 /** Source to PDF: the given line (the cursor's by default) shown and marked in the PDF. */
 async function syncForward(file, line) {
   if (!app.sessionId || !viewer.hasDocument) return
@@ -663,6 +709,7 @@ async function syncForward(file, line) {
 /** PDF to source: a double-click on the PDF moves the cursor to the line that made it. */
 async function syncInverse(point) {
   if (!app.sessionId) return
+  cancelFollow()
   try {
     const hit = await request('latex.syncInverse', { sessionId: app.sessionId, ...point })
     if (!hit) return
@@ -910,6 +957,9 @@ async function start() {
   }, 350)
   if (MODE === 'split') {
     app.applySplit = setupDivider()
+    for (const type of ['pointerdown', 'keydown', 'wheel', 'compositionstart']) {
+      els.source.addEventListener(type, cancelFollow, { capture: true, passive: true })
+    }
     const [session, { createSourceEditor }] = await Promise.all([orca.document.session({ debounceMs: 200 }), import('./source-editor.js')])
     app.doc = session
     app.editor = createSourceEditor(els.source, {

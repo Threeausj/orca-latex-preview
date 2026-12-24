@@ -872,6 +872,20 @@ export default async function activate(orca) {
     return session.build.synctex.forward(file ? path.resolve(session.build.rootDir, file) : session.file, Number(line))
   })
 
+  orca.panels.handle('latex.scrollMap', async ({ sessionId, rev, offset = 0 }) => {
+    const session = sessionOf(sessionId)
+    const { build } = session
+    if (build.compiling || build.pdf?.rev !== rev) return null
+    if (session.scrollMap?.rev !== rev) {
+      const rows = await build.synctex.scrollMap(session.file)
+      if (build.compiling || build.pdf?.rev !== rev) return null
+      session.scrollMap = { rev, rows }
+    }
+    // Keep even book-length maps within the answer limit.
+    const rows = session.scrollMap.rows.slice(offset, offset + 16000)
+    return { rows, more: offset + rows.length < session.scrollMap.rows.length }
+  })
+
   orca.panels.handle('latex.syncInverse', async ({ sessionId, page, x, y }) => {
     const session = sessionOf(sessionId)
     const hit = await session.build.synctex.inverse(Number(page), Number(x), Number(y))

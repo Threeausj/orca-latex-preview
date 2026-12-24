@@ -1,12 +1,14 @@
 // A scrolling PDF viewer on pdf.js: lazy page rendering, zoom, internal links, and a reading
 // position that survives replacing the document with a rebuilt one.
+import { scrollTarget } from './scroll-sync.js'
+
 let pdfjs
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
 const PAGE_GAP = 10
 
 /**
  * @param {{ scroller: HTMLElement, pageInput?: HTMLInputElement, pageCount?: HTMLElement, zoomLabel?: HTMLElement, onChange?: () => void,
- *   onRendered?: () => void, onDoubleClick?: (point: { page: number, x: number, y: number }) => void }} els
+ *   onRendered?: () => void, onScroll?: () => void, onDoubleClick?: (point: { page: number, x: number, y: number }) => void }} els
  */
 export function createViewer(els) {
   const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0, place: null }
@@ -14,22 +16,33 @@ export function createViewer(els) {
   // current one, and each page's searchable text (built once per document).
   const find = { query: '', hits: [], index: -1, texts: null, generation: 0 }
 
-  function readAnchor() {
-    const top = els.scroller.scrollTop
-    for (let i = 0; i < view.pages.length; i += 1) {
-      const page = view.pages[i]
-      const start = page.el.offsetTop - PAGE_GAP / 2
-      const end = page.el.offsetTop + page.el.offsetHeight + PAGE_GAP / 2
-      if (top < end) return { index: i, fraction: Math.max(0, (top - start) / (end - start)), left: els.scroller.scrollLeft }
+  let lastTop = 0
+  let revealing = false
+
+  function readAnchor(top = els.scroller.scrollTop) {
+    if (!view.pages.length) return { index: 0, fraction: 0, left: 0 }
+    // Both the toolbar and scroll sync look up a page on every scroll frame.
+    let index = 0
+    let last = view.pages.length - 1
+    while (index < last) {
+      const mid = Math.ceil((index + last) / 2)
+      if (view.pages[mid].el.offsetTop - PAGE_GAP / 2 <= top) index = mid
+      else last = mid - 1
     }
-    return { index: 0, fraction: 0, left: 0 }
+    const { el } = view.pages[index]
+    const start = el.offsetTop - PAGE_GAP / 2
+    const fraction = Math.max(0, (top - start) / (el.offsetHeight + PAGE_GAP))
+    return { index, fraction, left: els.scroller.scrollLeft }
   }
 
-  function restoreAnchor(anchor) {
+  function restoreAnchor(anchor, follow = false) {
     const page = view.pages[Math.min(anchor.index, view.pages.length - 1)]
     if (!page) return
     els.scroller.scrollTop = page.el.offsetTop - PAGE_GAP / 2 + anchor.fraction * (page.el.offsetHeight + PAGE_GAP)
     els.scroller.scrollLeft = anchor.left
+    // A zoom, tab restore or document replacement must not move the editor.
+    revealing = false
+    if (!follow) lastTop = els.scroller.scrollTop
   }
 
   function scaleFor(viewport1) {
@@ -428,8 +441,8 @@ export function createViewer(els) {
   /** Scrolls to the top of 1-based `pageNumber`, clamped to the document. */
   function goToPage(pageNumber) {
     if (!view.pages.length) return
-    const page = view.pages[Math.min(Math.max(1, Math.round(pageNumber)), view.pages.length) - 1]
-    els.scroller.scrollTop = page.el.offsetTop - PAGE_GAP
+    const index = Math.min(Math.max(1, Math.round(pageNumber)), view.pages.length) - 1
+    restoreAnchor({ index, fraction: 0, left: els.scroller.scrollLeft }, true)
     updateLabels()
   }
 
@@ -452,6 +465,8 @@ export function createViewer(els) {
     })
     const top = Math.min(...boxes.map((box) => box.y)) * page.scale
     const target = page.el.offsetTop + top - els.scroller.clientHeight / 3
+    // A forward search already started in the source. Do not follow it back.
+    revealing = true
     els.scroller.scrollTo({ top: Math.max(0, target), behavior: 'smooth' })
     const left = Math.min(...boxes.map((box) => box.x)) * page.scale
     if (left < els.scroller.scrollLeft || left > els.scroller.scrollLeft + els.scroller.clientWidth - 40) {
@@ -511,13 +526,30 @@ export function createViewer(els) {
   els.scroller.addEventListener(
     'wheel',
     (event) => {
-      if (!event.ctrlKey) return
+      if (!event.ctrlKey) {
+        revealing = false
+        return
+      }
       event.preventDefault()
       stepZoom(event.deltaY < 0 ? 1 : -1)
     },
     { passive: false }
   )
-  els.scroller.addEventListener('scroll', () => requestAnimationFrame(updateLabels), { passive: true })
+  for (const type of ['scrollend', 'pointerdown', 'keydown']) {
+    els.scroller.addEventListener(type, () => { revealing = false })
+  }
+  let scrollFrame = 0
+  els.scroller.addEventListener('scroll', () => {
+    if (revealing) lastTop = els.scroller.scrollTop
+    if (scrollFrame) return
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0
+      updateLabels()
+      if (lastTop === els.scroller.scrollTop) return
+      lastTop = els.scroller.scrollTop
+      if (!revealing && view.pages.length) els.onScroll?.()
+    })
+  }, { passive: true })
   let resizeTimer = 0
   new ResizeObserver(() => {
     if (view.zoom !== 'fit') return
@@ -536,6 +568,10 @@ export function createViewer(els) {
 
   return {
     show,
+    sourceAtCenter(anchors) {
+      const center = els.scroller.scrollTop + els.scroller.clientHeight / 2
+      return scrollTarget(anchors, view.pages, readAnchor(center).index + 1, center)
+    },
     captureViewport,
     showFrame({ canvas, pageCount }) {
       if (!view.place || view.pdf) return

@@ -45,6 +45,9 @@ Both compile with the TeX installation on your machine.
 
 ## Navigation and writing aids
 
+- **Follow PDF scrolling (SyncTeX).** In Editor | PDF, scroll the PDF to bring the matching
+  passage in the open source file to the center of the editor. The cursor and selection stay
+  in place. You can scroll the source independently.
 - **Source and PDF jumps (SyncTeX).** In Editor | PDF, double-click a word in the source to show
   its line in the PDF, marked for a moment (Ctrl+Alt+J does the same for the cursor's line).
   Double-click the PDF to put the cursor on the line that produced it. When that line is in

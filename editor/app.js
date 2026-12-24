@@ -3,6 +3,7 @@ window.__pluginStarted = true
 // orca.document.session(), edits it in the split view, and sends its text to the plugin worker,
 // which compiles it (unsaved edits included) and returns the PDF.
 import { createViewer } from './viewer.js'
+import { cachedFrame, cachedPdf, rememberFrame, rememberPdf } from './preview-cache.js'
 
 const MODE = document.body.dataset.mode // 'pdf' | 'split'
 const $ = (id) => document.getElementById(id)
@@ -80,9 +81,11 @@ const viewer = createViewer({
   pageCount: $('pageCount'),
   zoomLabel: els.zoomLabel,
   onChange: () => {
+    els.viewer.querySelector('.preview-frame')?.remove()
     els.empty.hidden = true
     els.download.disabled = false
   },
+  onRendered: scheduleFrame,
   onDoubleClick: (point) => void syncInverse(point),
   onFind: (result) => showFindResult(result)
 })
@@ -109,7 +112,7 @@ const app = {
 // ------------------------------------------------------------------ messages
 
 function setEmpty(title, text) {
-  if (viewer.hasDocument) return
+  if (viewer.hasDocument || els.viewer.querySelector('.preview-frame')) return
   els.empty.hidden = false
   els.empty.querySelector('.title').textContent = title
   els.empty.querySelector('.muted').textContent = text ?? ''
@@ -170,6 +173,41 @@ function restorePlace() {
   if (place.pdf) viewer.setPlace(place.pdf)
   if (place.split && app.applySplit) app.applySplit(place.split)
   if (place.source && app.editor) app.editor.setPlace(place.source)
+  return place.pdf
+}
+
+let frameTimer = 0
+let savedFrame = ''
+
+function frameId(digest, place) {
+  return JSON.stringify([digest, place, els.viewer.offsetWidth, els.viewer.offsetHeight])
+}
+
+function scheduleFrame() {
+  clearTimeout(frameTimer)
+  frameTimer = setTimeout(() => {
+    const state = app.state
+    if (app.closed || !state?.pdfDigest || state.rev !== app.shownRev) return
+    const place = viewer.getPlace()
+    if (!place) return
+    const id = frameId(state.pdfDigest, place)
+    if (id === savedFrame) return
+    const canvas = viewer.captureViewport(place.index)
+    if (!canvas) return
+    savePlace()
+    rememberFrame(placeKey(), id, canvas, viewer.pageCount)
+    savedFrame = id
+  }, 120)
+}
+
+async function restoreFrame(digest, place) {
+  if (!digest || !place) return
+  const id = frameId(digest, place)
+  const frame = await cachedFrame(placeKey(), id)
+  if (!frame || app.closed || viewer.hasDocument || app.state?.pdfDigest !== digest || !app.loadingRev) return
+  els.empty.hidden = true
+  viewer.showFrame(frame)
+  savedFrame = id
 }
 
 let placeTimer = 0
@@ -182,6 +220,7 @@ function placeChanged() {
 }
 
 function trackPlace() {
+  els.viewer.addEventListener('scroll', scheduleFrame, { passive: true })
   document.addEventListener('scroll', placeChanged, { capture: true, passive: true })
   for (const type of ['keyup', 'pointerup']) document.addEventListener(type, placeChanged, true)
   document.addEventListener('visibilitychange', () => {
@@ -210,7 +249,6 @@ function pruneStoredPlaces() {
 async function attach(choice) {
   if (app.attaching) return app.attaching
   app.attaching = (async () => {
-    setStatus('', 'Opening preview…')
     const input = await withText({ ...choice }, app.doc.value)
     const answer = await request('latex.attach', input, 120000)
     if (!answer.sessionId) {
@@ -220,10 +258,11 @@ async function attach(choice) {
     app.sessionId = answer.sessionId
     const firstAttach = !app.file
     app.file = answer.file
-    if (firstAttach) restorePlace()
+    const place = firstAttach && restorePlace()
     app.relToRoot = answer.relToRoot
     els.compile.disabled = false
     applyState(answer.state)
+    if (place) void restoreFrame(answer.state?.pdfDigest, place)
     if (answer.jump) jumpToLine(answer.jump.line)
     return true
   })()
@@ -371,7 +410,7 @@ function applyState(state) {
     void refreshProject()
   }
   if (state.rev && state.rev !== app.shownRev && state.rev !== app.loadingRev) {
-    void loadPdf(state.rev, state.chunks, state.pdfSize)
+    void loadPdf(state)
   }
 }
 
@@ -669,22 +708,46 @@ function decodeInto(text, into, offset) {
   return binary.length
 }
 
-async function loadPdf(rev, chunks, size) {
+async function fetchPdf({ rev, chunks, pdfSize }) {
+  const bytes = new Uint8Array(pdfSize)
+  let offset = 0
+  for (let index = 0; index < chunks; index += 1) {
+    const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000)
+    if (app.loadingRev !== rev) return null
+    offset += decodeInto(data, bytes, offset)
+  }
+  return bytes
+}
+
+async function loadPdf(state) {
+  const { rev, pdfDigest, pdfSize } = state
   app.loadingRev = rev
   try {
-    const bytes = new Uint8Array(size)
-    let offset = 0
-    for (let index = 0; index < chunks; index += 1) {
-      const { data } = await request('latex.chunk', { sessionId: app.sessionId, rev, index }, 60000)
-      if (app.loadingRev !== rev) return
-      offset += decodeInto(data, bytes, offset)
+    let bytes = await cachedPdf(pdfDigest, pdfSize)
+    if (app.loadingRev !== rev) return
+    if (bytes) {
+      try {
+        await viewer.show(bytes.slice()) // PDF.js takes ownership of the copy.
+      } catch {
+        bytes = null // Retry from the worker if a cache entry is unreadable.
+      }
     }
-    app.bytes = bytes.slice()
-    await viewer.show(bytes) // pdf.js takes ownership of `bytes`
+    if (!bytes && app.loadingRev === rev) {
+      bytes = await fetchPdf(state)
+      if (!bytes) return
+      await viewer.show(bytes.slice())
+      rememberPdf(pdfDigest, bytes)
+    }
+    if (app.loadingRev !== rev) return
+    app.bytes = bytes
     app.shownRev = rev
+    scheduleFrame()
     showBanner('')
   } catch (error) {
-    if (error.code !== 'conflict') showBanner(`Could not load the PDF: ${error.message}`)
+    if (app.loadingRev === rev && error.code !== 'conflict') {
+      setEmpty('Could not load the PDF')
+      showBanner(`Could not load the PDF: ${error.message}`)
+    }
   } finally {
     if (app.loadingRev === rev) app.loadingRev = 0
   }
@@ -839,10 +902,16 @@ async function start() {
     setEmpty('This Orca is too old', 'The LaTeX views need Orca 1.4.246 or newer.')
     return
   }
+  // Give a returning tab time to paint its frame before showing a loading message.
+  setTimeout(() => {
+    if (app.closed || !els.empty.hidden || viewer.hasDocument || els.viewer.querySelector('.preview-frame')) return
+    if (!els.status.textContent) setStatus('', 'Opening preview…')
+    if (!els.status.classList.contains('failed')) setEmpty('Opening preview…')
+  }, 350)
   if (MODE === 'split') {
     app.applySplit = setupDivider()
-    const { createSourceEditor } = await import('./source-editor.js')
-    app.doc = await orca.document.session({ debounceMs: 200 })
+    const [session, { createSourceEditor }] = await Promise.all([orca.document.session({ debounceMs: 200 }), import('./source-editor.js')])
+    app.doc = session
     app.editor = createSourceEditor(els.source, {
       text: app.doc.value,
       readOnly: app.doc.readOnly,

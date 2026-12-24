@@ -1,14 +1,12 @@
 // A scrolling PDF viewer on pdf.js: lazy page rendering, zoom, internal links, and a reading
 // position that survives replacing the document with a rebuilt one.
-import * as pdfjs from './vendor/pdfjs/pdf.min.mjs'
-
-pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href
+let pdfjs
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
 const PAGE_GAP = 10
 
 /**
  * @param {{ scroller: HTMLElement, pageInput?: HTMLInputElement, pageCount?: HTMLElement, zoomLabel?: HTMLElement, onChange?: () => void,
- *   onDoubleClick?: (point: { page: number, x: number, y: number }) => void }} els
+ *   onRendered?: () => void, onDoubleClick?: (point: { page: number, x: number, y: number }) => void }} els
  */
 export function createViewer(els) {
   const view = { pdf: null, pages: [], zoom: 'fit', observer: null, generation: 0, place: null }
@@ -64,8 +62,35 @@ export function createViewer(els) {
     page.canvas?.remove()
     page.canvas = canvas
     page.el.prepend(canvas)
+    if (page.el.isConnected) els.onRendered?.()
     void addTextLayer(page, viewport, generation)
     void addLinks(page)
+  }
+
+  /** Copy just the visible parts of finished pages, without selection or search overlays. */
+  function captureViewport(first) {
+    const { clientWidth: width, clientHeight: height } = els.scroller
+    if (!width || !height) return null
+    const bounds = els.scroller.getBoundingClientRect()
+    const ratio = Math.min(window.devicePixelRatio || 1, Math.sqrt(1600000 / (width * height)))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.floor(width * ratio)
+    canvas.height = Math.floor(height * ratio)
+    const ctx = canvas.getContext('2d', { alpha: false })
+    ctx.scale(ratio, ratio)
+    ctx.fillStyle = getComputedStyle(els.scroller).backgroundColor
+    ctx.fillRect(0, 0, width, height)
+    let painted = false
+    for (let i = first; i < view.pages.length; i += 1) {
+      const page = view.pages[i]
+      const rect = page.el.getBoundingClientRect()
+      if (rect.top >= bounds.bottom) break
+      if (rect.bottom <= bounds.top) continue
+      if (!page.canvas || page.rendered !== page.scale) return null
+      ctx.drawImage(page.canvas, rect.left - bounds.left, rect.top - bounds.top, rect.width, rect.height)
+      painted = true
+    }
+    return painted ? canvas : null
   }
 
   /** Invisible text over the canvas, so text can be selected with the mouse and copied. */
@@ -151,7 +176,7 @@ export function createViewer(els) {
   }
 
   function currentScale() {
-    return view.pages[0]?.scale ?? 1
+    return view.pages[0]?.scale ?? (view.zoom === 'fit' ? 1 : view.zoom)
   }
 
   function updateLabels() {
@@ -159,12 +184,15 @@ export function createViewer(els) {
       els.zoomLabel.textContent = view.zoom === 'fit' ? 'Fit' : `${Math.round(currentScale() * 100)}%`
       els.zoomLabel.title = `Fit to width (now ${Math.round(currentScale() * 100)}%)`
     }
-    if (els.pageInput && view.pages.length) {
+    const count = view.pages.length || view.place?.pageCount
+    if (els.pageInput && count) {
       els.pageInput.parentElement.hidden = false
-      els.pageCount.textContent = `/ ${view.pages.length}`
-      els.pageInput.style.width = `${String(view.pages.length).length + 1.2}ch`
+      els.pageInput.disabled = !view.pages.length
+      els.pageCount.textContent = `/ ${count}`
+      els.pageInput.style.width = `${String(count).length + 1.2}ch`
       // Leave what the reader is typing alone.
-      if (document.activeElement !== els.pageInput) els.pageInput.value = String(readAnchor().index + 1)
+      const anchor = view.pages.length ? readAnchor() : view.place
+      if (document.activeElement !== els.pageInput) els.pageInput.value = String(anchor.index + 1)
     }
   }
 
@@ -202,6 +230,11 @@ export function createViewer(els) {
   async function show(bytes) {
     const generation = ++view.generation
     const anchor = view.pages.length ? readAnchor() : (view.place ?? { index: 0, fraction: 0, left: 0 })
+    // Start the editor and restore its cached viewport before loading PDF.js.
+    if (!pdfjs) {
+      pdfjs = await import('./vendor/pdfjs/pdf.min.mjs')
+      pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdfjs/pdf.worker.min.mjs', import.meta.url).href
+    }
     const doc = await pdfjs.getDocument({
       // No character maps or standard font files: the store refuses binary files, and TeX
       // engines embed every font, so pdf.js falls back to system fonts only for other PDFs.
@@ -209,8 +242,7 @@ export function createViewer(els) {
       isEvalSupported: false,
       enableXfa: false
     }).promise
-    const pdfPages = []
-    for (let n = 1; n <= doc.numPages; n += 1) pdfPages.push(await doc.getPage(n))
+    const pdfPages = await Promise.all(Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1)))
     if (generation !== view.generation) {
       void doc.destroy()
       return
@@ -504,6 +536,13 @@ export function createViewer(els) {
 
   return {
     show,
+    captureViewport,
+    showFrame({ canvas, pageCount }) {
+      if (!view.place || view.pdf) return
+      view.place.pageCount = pageCount
+      els.scroller.prepend(canvas)
+      updateLabels()
+    },
     reveal,
     find: (query) => runFind(query),
     findNext: () => stepFind(1),

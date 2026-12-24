@@ -224,6 +224,8 @@ export default async function activate(orca) {
   function snapshot(build) {
     if (!build) return null
     const r = build.result
+    // A worker restart assigns a new revision even when the local PDF is identical.
+    if (build.pdf && !build.workspace?.remote) build.pdf.digest ??= hash(build.pdf.bytes)
     return {
       version: build.version,
       root: build.root,
@@ -231,6 +233,7 @@ export default async function activate(orca) {
       engine: build.engine,
       status: build.status,
       rev: build.pdf ? build.pdf.rev : 0,
+      pdfDigest: build.pdf?.digest,
       pdfSize: build.pdf ? build.pdf.bytes.length : 0,
       chunks: build.pdf ? Math.ceil(build.pdf.bytes.length / CHUNK_BYTES) : 0,
       outDir: build.outDir,

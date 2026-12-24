@@ -39,6 +39,9 @@ Both compile with the TeX installation on your machine.
   between them) when you switch tabs and come back. Zoom with the buttons, Ctrl+scroll, Ctrl+= and
   Ctrl+-; Ctrl+0 fits the page width. Internal links (table of contents, `\ref`, citations)
   jump within the PDF. Ctrl+Enter recompiles. The save button exports the PDF.
+- When you return to a local file, the viewer can show the last visible pages while PDF.js
+  starts. It keeps up to six viewport images and three PDFs of up to 12 MiB each in the
+  plugin's IndexedDB cache and checks the PDF contents before reusing a cached view.
 
 ## Navigation and writing aids
 
